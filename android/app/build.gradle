@@ -18,7 +18,7 @@ def games = [
                 exe: 'Fallout3.exe', esm: 'Fallout3.esm', iniDir: 'Fallout3', ini: 'FalloutPrefs.ini',
                 dlls: 'd3dx9_42.dll,D3DCompiler_42.dll,binkw32.dll,libvorbis.dll,libvorbisfile.dll',
                 sha: '6d09781426a5c61aed59addec130a8009849e3c7', define: 'GAME_FALLOUT3'],
-    // Fallout: New Vegas 1.4.0.525. sha: the Steam FalloutNV.exe (decrypted at load by
+    // Fallout: New Vegas 1.4.0.525 (and 525a via gen/EXE_SHA1, see above). sha: the Steam FalloutNV.exe (decrypted at load by
     // runtime/steamstub.c) and the same exe after tools/steamstub_unpack.py. A DRM-free
     // exe from another store only works if gen/ was lifted from it: add its SHA-1 here.
     falloutnv: [pkg: 'com.tj.fallout', app: 'Fallout', title: 'Fallout Recompiled', name: 'Fallout: New Vegas',
@@ -28,6 +28,18 @@ def games = [
 ]
 def g = games[game]
 if (g == null) throw new GradleException("unknown -Pgame=" + game + " (oblivion, fallout3 or falloutnv)")
+// Also accept the exe gen/ was lifted from (e.g. New Vegas 1.4.0.525a): the
+// regen script writes its SHA-1s (as shipped and unpacked) to gen/EXE_SHA1.
+// -PexeSha=sha1,sha1 adds more by hand.
+if (g.sha) {
+    def extra = []
+    def f = new File(rootDir, '../gen/EXE_SHA1')
+    if (f.exists()) extra += f.readLines()
+    if (project.hasProperty('exeSha')) extra += project.property('exeSha').toString().split(',').toList()
+    extra = extra.collect { it.trim().toLowerCase() }.findAll { it ==~ /[0-9a-f]{40}/ }
+    def all = (g.sha.split(',').toList() + extra).unique()
+    g = g + [sha: all.join(',')]
+}
 
 android {
     namespace "com.tj.oblivion"
@@ -52,8 +64,10 @@ android {
         versionName dual ? "0.1-dual" : "0.1"
         externalNativeBuild {
             cmake {
-                arguments "-DANDROID_STL=c++_shared", "-DANDROID_PLATFORM=android-28",
-                          "-DPORT_GAME=" + g.define
+                arguments(*(["-DANDROID_STL=c++_shared", "-DANDROID_PLATFORM=android-28",
+                          "-DPORT_GAME=" + g.define] +
+                          // -PcmakeExtra=-DA=1,-DB=2: extra CMake arguments (CI: ccache, LB_GEN_JOBS)
+                          (project.hasProperty('cmakeExtra') ? project.property('cmakeExtra').toString().split(',').toList() : [])))
                 abiFilters 'arm64-v8a'
             }
         }

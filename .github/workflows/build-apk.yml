@@ -1,0 +1,252 @@
+# Builds the Fallout: New Vegas APK on GitHub's public runners (4 cores, 16 GB).
+# THIS REPOSITORY IS PUBLIC, so:
+# - the game files are read from the PRIVATE repo below (secret GAME_REPO_TOKEN: a
+#   fine-grained token with read-only "Contents" access to that repo only);
+# - the APK is uploaded inside a zip encrypted with the secret APK_PASSWORD;
+# - gen/ and the compiled objects stay in this repo's Actions cache (not downloadable).
+# Run it from the Actions tab ("Run workflow"). If a job fails or times out, use
+# "Re-run failed jobs": gen/ and the compiled objects are cached.
+name: Build APK (public runners)
+on:
+  workflow_dispatch:
+env:
+  GAME_REPO: skyfeaf54192-blip/Fallout_Android_GOG
+  NDK_VERSION: 29.0.14206865
+  SHARDS: 16
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_BASEDIR: ${{ github.workspace }}
+  CCACHE_MAXSIZE: 20G
+  CCACHE_COMPRESS: "1"
+  CCACHE_COMPILERCHECK: "string:ndk-29.0.14206865"
+  CCACHE_SLOPPINESS: "include_file_mtime,include_file_ctime,time_macros"
+  CMAKE_EXTRA: "-DCMAKE_C_COMPILER_LAUNCHER=ccache,-DCMAKE_CXX_COMPILER_LAUNCHER=ccache,-DLB_GEN_JOBS=4"
+jobs:
+  # 1. Recompile the exe and DLLs into gen/ (cached by the exe's SHA-1).
+  gen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      sha: ${{ steps.key.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the secrets
+        env: { T: "${{ secrets.GAME_REPO_TOKEN }}", P: "${{ secrets.APK_PASSWORD }}" }
+        run: |
+          [ -n "$T" ] || { echo "::error::secret GAME_REPO_TOKEN is missing"; exit 1; }
+          [ -n "$P" ] || { echo "::error::secret APK_PASSWORD is missing"; exit 1; }
+          if find game -iname '*.exe' -o -iname '*.dll' | grep -q .; then
+            echo "::error::game files were committed to this PUBLIC repo: delete them"; exit 1; fi
+      - name: Game files from the private repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.GAME_REPO }}
+          token: ${{ secrets.GAME_REPO_TOKEN }}
+          path: private
+          sparse-checkout: game
+      - name: Check the game files
+        id: key
+        run: |
+          cp private/game/*.* game/ && rm -rf private
+          for f in FalloutNV.exe d3dx9_38.dll binkw32.dll libvorbis.dll libvorbisfile.dll; do
+            [ -n "$(find game -maxdepth 1 -iname "$f")" ] || { echo "::error::game/$f is missing in $GAME_REPO"; exit 1; }
+          done
+          sha=$(sha1sum game/FalloutNV.exe | cut -c1-40)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "key=gen-$sha-${{ hashFiles('tools/**') }}" >> "$GITHUB_OUTPUT"
+      - name: Is gen/ cached?
+        id: gen
+        uses: actions/cache/restore@v4
+        with: { path: gen, key: "${{ steps.key.outputs.key }}", lookup-only: true }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: Recompile the exe and DLLs into gen/ (about 20-40 min)
+        if: steps.gen.outputs.cache-hit != 'true'
+        run: |
+          pip install capstone==5.0.9 pefile==2024.8.26 cryptography
+          python3 tools/regen_gen_falloutnv.py game
+      - name: Save gen/
+        if: steps.gen.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with: { path: gen, key: "${{ steps.key.outputs.key }}" }
+      - name: Imports with no shim (for information)
+        run: |
+          pip install pefile==2024.8.26 > /dev/null
+          f() { find game -maxdepth 1 -iname "$1" | head -1; }
+          python3 tools/check_imports.py "$(f FalloutNV.exe)" "$(f d3dx9_38.dll)" "$(f binkw32.dll)" "$(f libvorbis.dll)" "$(f libvorbisfile.dll)" || true
+      - name: Remove the game files
+        if: always()
+        run: rm -f game/*.exe game/*.EXE game/*.dll game/*.DLL
+
+  # 2. Compile the recompiled code, split over SHARDS runners.
+  compile:
+    needs: gen
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache-${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - uses: actions/cache/restore@v4
+        with: { path: gen, key: "${{ needs.gen.outputs.key }}", fail-on-cache-miss: true }
+      - name: Restore this shard's objects (earlier attempts)
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-${{ matrix.shard }}
+          key: ccache-${{ needs.gen.outputs.sha }}-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-${{ needs.gen.outputs.sha }}-${{ matrix.shard }}-
+      - name: Configure (CMake command lines)
+        run: |
+          cd android
+          ./gradlew "configureCMakeDebug[arm64-v8a]" --no-daemon -Pgame=falloutnv -PndkVersion=$NDK_VERSION "-PcmakeExtra=$CMAKE_EXTRA"
+      - name: Compile shard ${{ matrix.shard }}
+        timeout-minutes: 280
+        run: |
+          ccache -z
+          db=$(find android/app/.cxx -name compile_commands.json | grep arm64 | head -1)
+          echo "$db"
+          python3 .github/scripts/compile_shard.py "$db" ${{ matrix.shard }} $SHARDS 4
+          ccache -s
+      - name: Save this shard's objects
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache-${{ matrix.shard }}
+          key: ccache-${{ needs.gen.outputs.sha }}-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # 3. Build the APK from the shards' objects, then encrypt it.
+  apk:
+    needs: [gen, compile]
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - uses: actions/cache/restore@v4
+        with: { path: gen, key: "${{ needs.gen.outputs.key }}", fail-on-cache-miss: true }
+      - name: Restore shard 0 objects
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-0
+          key: ccache-${{ needs.gen.outputs.sha }}-0-none
+          restore-keys: ccache-${{ needs.gen.outputs.sha }}-0-
+      - name: Restore shard 1 objects
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-1
+          key: ccache-${{ needs.gen.outputs.sha }}-1-none
+          restore-keys: ccache-${{ needs.gen.outputs.sha }}-1-
+      - name: Restore shard 2 objects
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-2
+          key: ccache-${{ needs.gen.outputs.sha }}-2-none
+          restore-keys: ccache-${{ needs.gen.outputs.sha }}-2-
+      - name: Restore shard 3 objects
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-3
+          key: ccache-${{ needs.gen.outputs.sha }}-3-none
+          restore-keys: ccache-${{ needs.gen.outputs.sha }}-3-
+      - name: Restore shard 4 objects
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-4
+          key: ccache-${{ needs.gen.outputs.sha }}-4-none
+          restore-keys: ccache-${{ needs.gen.outputs.sha }}-4-
+      - name: Restore shard 5 objects
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-5
+          key: ccache-${{ needs.gen.outputs.sha }}-5-none
+          restore-keys: ccache-${{ needs.gen.outputs.sha }}-5-
+      - name: Restore shard 6 objects
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-6
+          key: ccache-${{ needs.gen.outputs.sha }}-6-none
+          restore-keys: ccache-${{ needs.gen.outputs.sha }}-6-
+      - name: Restore shard 7 objects
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-7
+          key: ccache-${{ needs.gen.outputs.sha }}-7-none
+          restore-keys: ccache-${{ needs.gen.outputs.sha }}-7-
+      - name: Restore shard 8 objects
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-8
+          key: ccache-${{ needs.gen.outputs.sha }}-8-none
+          restore-keys: ccache-${{ needs.gen.outputs.sha }}-8-
+      - name: Restore shard 9 objects
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-9
+          key: ccache-${{ needs.gen.outputs.sha }}-9-none
+          restore-keys: ccache-${{ needs.gen.outputs.sha }}-9-
+      - name: Restore shard 10 objects
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-10
+          key: ccache-${{ needs.gen.outputs.sha }}-10-none
+          restore-keys: ccache-${{ needs.gen.outputs.sha }}-10-
+      - name: Restore shard 11 objects
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-11
+          key: ccache-${{ needs.gen.outputs.sha }}-11-none
+          restore-keys: ccache-${{ needs.gen.outputs.sha }}-11-
+      - name: Restore shard 12 objects
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-12
+          key: ccache-${{ needs.gen.outputs.sha }}-12-none
+          restore-keys: ccache-${{ needs.gen.outputs.sha }}-12-
+      - name: Restore shard 13 objects
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-13
+          key: ccache-${{ needs.gen.outputs.sha }}-13-none
+          restore-keys: ccache-${{ needs.gen.outputs.sha }}-13-
+      - name: Restore shard 14 objects
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-14
+          key: ccache-${{ needs.gen.outputs.sha }}-14-none
+          restore-keys: ccache-${{ needs.gen.outputs.sha }}-14-
+      - name: Restore shard 15 objects
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-15
+          key: ccache-${{ needs.gen.outputs.sha }}-15-none
+          restore-keys: ccache-${{ needs.gen.outputs.sha }}-15-
+      - name: Merge the shards' objects
+        run: |
+          mkdir -p .ccache
+          for d in .ccache-*; do [ -d "$d" ] && cp -rn "$d"/. .ccache/ && rm -rf "$d"; done
+          du -sh .ccache
+      - name: Build the APK
+        timeout-minutes: 280
+        run: |
+          ccache -z
+          cd android
+          ./gradlew assembleDebug --no-daemon -Pgame=falloutnv -PndkVersion=$NDK_VERSION "-PcmakeExtra=$CMAKE_EXTRA"
+          ccache -s
+      - name: Encrypt the APK (zip, AES-256, password = secret APK_PASSWORD)
+        env: { P: "${{ secrets.APK_PASSWORD }}" }
+        run: |
+          sudo apt-get install -y p7zip-full > /dev/null
+          cp android/app/build/outputs/apk/debug/app-debug.apk Fallout-GOG.apk
+          7z a -tzip -mem=AES256 "-p$P" Fallout-apk.zip Fallout-GOG.apk > /dev/null
+          rm Fallout-GOG.apk android/app/build/outputs/apk/debug/app-debug.apk
+          ls -la Fallout-apk.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Fallout-apk-encrypted
+          path: Fallout-apk.zip
+          retention-days: 7

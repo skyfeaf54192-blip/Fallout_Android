@@ -3,7 +3,7 @@ rem Windows build for the Fallout: New Vegas Android port (com.tj.fallout). Uses
 rem (downloaded automatically if missing); system Java / JAVA_HOME are ignored.
 rem Usage: build_windows_falloutnv.bat C:\path\to\FalloutNVFolder
 rem Needs: Python 3.10+, Android SDK (platform 34, build-tools 34, cmake 3.22.1) with ANDROID_HOME
-rem set, and NDK 29.0.14206865 (or edit NDKV). FalloutNVFolder holds FalloutNV.exe (Steam 1.4.0.525 or DRM-free), d3dx9_38.dll,
+rem set, and NDK 29.0.14206865 (or edit NDKV). FalloutNVFolder holds FalloutNV.exe (Steam 1.4.0.525/525a or DRM-free), d3dx9_38.dll,
 rem binkw32.dll, libvorbis.dll and libvorbisfile.dll.
 setlocal enabledelayedexpansion
 set NDKV=29.0.14206865

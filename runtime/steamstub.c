@@ -1,5 +1,5 @@
 /* SteamStub Variant 2.1 (x86) unpacker for TESV.exe (Skyrim, 2011) and
- * FalloutNV.exe (Fallout: New Vegas 1.4.0.525, Steam).
+ * FalloutNV.exe (Fallout: New Vegas 1.4.0.525 / 525a, Steam).
  *
  * The retail Steam TESV.exe ships SteamStub-encrypted: its real .text is
  * AES-256-CBC encrypted and a .bind section holds the DRM stub + payload.
@@ -48,6 +48,14 @@ static const steamstub_profile k_profiles[] = {
      * mov eax,[ebp+8]; push eax; call +0x14; mov ecx,eax; call ... */
     { "FalloutNV.exe", 22380u, 0x254, 0x938, 0x468, 0x478,
       {0x55,0x8b,0xec,0x8b,0x45,0x08,0x50,0xe8,0x14,0x00,0x00,0x00,0x8b,0xc8,0xe8,0x2d} },
+    /* Another Steam build (e.g. New Vegas 1.4.0.525a): tools/steamstub_unpack.py
+     * finds its offsets and prologue at build time and writes them into gen/. */
+#if defined(__has_include)
+#if __has_include("steamstub_extra.h")
+#include "steamstub_extra.h"
+    STEAMSTUB_EXTRA_PROFILE
+#endif
+#endif
 };
 #define N_PROFILES ((int)(sizeof(k_profiles) / sizeof(k_profiles[0])))
 
@@ -250,8 +258,32 @@ int steamstub_unpack(uint8_t *buf, long n, uint32_t *oep_out) {
     if (!payload) return -1;
     memcpy(payload, buf + payoff, pds);
     steam_xor(payload, pds, 0);
-    if (pr->off_stolen + 16 > pds || pr->off_aeskey + 32 > pds ||
-        pr->off_aesiv + 16 > pds || pr->off_oep + 4 > pds) { free(payload); LOG("steamstub: payload too small"); return -1; }
+    /* Several builds share an AppID (New Vegas 1.4.0.525 and 525a): use the
+     * last profile for it whose offsets decrypt .text[0..16) to its prologue
+     * (the one generated into gen/ for the lifted exe comes last). */
+    {
+        const steamstub_profile *pick = NULL;
+        for (int g = N_PROFILES - 1; g >= 0 && !pick; g--) {
+            const steamstub_profile *q = &k_profiles[g];
+            if (q->appid != pr->appid) continue;
+            if (q->off_stolen + 16 > pds || q->off_aeskey + 32 > pds ||
+                q->off_aesiv + 16 > pds || q->off_oep + 4 > pds) continue;
+            uint8_t rk0[AES_KEYEXP], iv0[16], b0[16];
+            aes_key_expansion(rk0, payload + q->off_aeskey);
+            memcpy(iv0, payload + q->off_aesiv, 16);
+            aes_decrypt_block(rk0, iv0);
+            memcpy(b0, payload + q->off_stolen, 16);
+            aes_decrypt_block(rk0, b0);
+            for (int i = 0; i < 16; i++) b0[i] ^= iv0[i];
+            if (!memcmp(b0, q->prologue, 16)) pick = q;
+        }
+        if (!pick) {
+            free(payload);
+            LOG("steamstub: no known %s build decrypts this exe (rebuild gen/ from it)", pr->name);
+            return -1;
+        }
+        pr = pick;
+    }
 
     /* Step 5: AES-256-CBC decrypt the code section.
      * key/iv/stolen sit at fixed offsets in the payload for this build. The

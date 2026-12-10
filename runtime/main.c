@@ -157,7 +157,7 @@ static uint32_t load_pe(const char *path, uint32_t want_base, const char *modnam
         int r = steamstub_unpack(buf, n, &steam_oep);
         if (r < 0 || (r > 0 && !steam_oep))
             rt_fatal("%s is a Steam-protected exe this port does not know (the code could not be decrypted). "
-                     "Use the Steam " GAME_EXE " (1.4.0.525 for New Vegas) or a DRM-free copy.", path);
+                     "Use the Steam " GAME_EXE " (1.4.0.525 or 525a for New Vegas, the same one gen/ was built from) or a DRM-free copy.", path);
         if (r > 0) {
             steam_stub = 1;
             entry = base + (steam_oep - pref);

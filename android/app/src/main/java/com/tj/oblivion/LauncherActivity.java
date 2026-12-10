@@ -369,7 +369,7 @@ public class LauncherActivity extends Activity {
         else {
             String got = sha1(exe);
             if (got == null) bad.add("cannot read " + exeName);
-            // The Steam FalloutNV.exe (1.4.0.525) is fine: the game decrypts its
+            // The Steam FalloutNV.exe (1.4.0.525 / 525a) is fine: the game decrypts its
             // SteamStub wrapper at load (runtime/steamstub.c).
             else if (!BuildConfig.GAME_SHA.isEmpty() && !java.util.Arrays.asList(BuildConfig.GAME_SHA.split(",")).contains(got))
                 bad.add(exeName + " is not the tested version (SHA-1 " + got.substring(0, 8) + ")");
